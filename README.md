@@ -56,3 +56,24 @@ bash ./run_right.sh --button-uv 326 349 --execute
 - `SOURCE_SHA256.json`：从设备备份的脚本摘要，便于核对原版。
 
 场景代码采用 x=0.750 m 的单墙模型，并非任意环境的完整避障系统。仓库上传只做源码备份与静态检查，未重新执行实机运动验收。
+
+## B1、B2、E1 粗定位
+
+`locate_b1_b2_e1.py` 按 **B1 → B2 → E1** 输出。识别部分沿用 `nine-control-recognition` 的 `c6faeeb` 版本和随附 YOLO 权重。其他控件的检测框可以作为编号的布局线索。每个目标至少需要三帧且过半数观测通过，三维中心和表面法向还需跨帧一致。任一目标未通过时，报告保留该目标的拒绝原因和其他目标的结果，程序返回非零退出码。
+
+在 ROS 2 Humble 的 Orin 上加载现有环境，确保同一 Python 解释器能导入 `ultralytics`、`cv_bridge`、`numpy`、`cv2` 和 `scipy`。实时定位使用头部相机的对齐 RGB-D、相机内外参、升降和云台反馈。
+
+```bash
+source ./robot_env.bash
+/usr/bin/python3 locate_b1_b2_e1.py
+```
+
+输出保存在 `runs/three_controls_*/result.json`。`point_m` 是 `base_link` 下的三维中心，`preapproach_m` 是沿该坐标系 −X 后退 0.100 m 的 TCP 目标。每帧的标注图保存在同一目录。
+
+加 `--plan` 可在 MoveIt 和碰撞检查器已就绪时，按同一顺序计算三条独立的规划预览。每条都以本次采集时的机械臂状态为起点，报告中的轨迹用于预览。此入口只受理定位和规划预览参数。
+
+```bash
+/usr/bin/python3 locate_b1_b2_e1.py --plan
+```
+
+离线回放可用 `--snapshot 帧1.npz 帧2.npz 帧3.npz`，提供至少三次独立采集。每个文件内需有 `rgb`（BGR8）、`depth`（已配准的 uint16 毫米深度）、`k`、`d` 和 `T`（采集时的光学坐标系到 `base_link` 变换），与原程序的 `measurement.npz` 格式一致。当前几何验证使用历史 RGB 图和合成对齐深度，三控件实机深度及规划仍待现场复验。
