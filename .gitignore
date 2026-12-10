@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+runs/
+build/
+coarse_scene_checker
+*.log
+*.jpg
+*.png
+.env
+*.local.yaml
