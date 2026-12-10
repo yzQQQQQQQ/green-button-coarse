@@ -1,6 +1,7 @@
 """Read the head RGB-D camera and plan a right-fingertip pre-approach on the Orin."""
 import time
 from collections import deque
+from threading import Lock, Thread
 
 import cv2
 import numpy as np
@@ -58,6 +59,7 @@ def recent_pairs(rgb, depth, ci, now_mono, now_ros):
 
 def capture(node, *, camera_only=False):
     import rclpy
+    from rclpy.executors import SingleThreadedExecutor
     from cv_bridge import CvBridge
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data as qos
     from head_mount_fk import mount_chain, exposure_pose
@@ -82,57 +84,85 @@ def capture(node, *, camera_only=False):
     rgb, depth, info = deque(maxlen=40), deque(maxlen=40), deque(maxlen=12)
     joints = {k: deque(maxlen=500) for k in MOUNT_JOINTS}
     arm = deque(maxlen=800)
+    feedback_lock = Lock()
     def receive_joints(msg):
         ts = time.monotonic()
-        for name, pos in zip(msg.name, msg.position):
-            if name in joints:
-                joints[name].append((ts, stamp(msg), pos))
-        if "right_arm_joint7" in msg.name:
-            arm.append((ts, msg))
+        with feedback_lock:
+            for name, pos in zip(msg.name, msg.position):
+                if name in joints:
+                    joints[name].append((ts, stamp(msg), pos))
+            if "right_arm_joint7" in msg.name:
+                arm.append((ts, msg))
     image_qos = QoSProfile(depth=4, reliability=ReliabilityPolicy.RELIABLE)
+    joint_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
+    joint_node = rclpy.create_node(f"{node.get_name()}_capture_joints", context=node.context)
+    joint_node.create_subscription(JointState, "/joint_states", receive_joints, joint_qos)
     subs = [node.create_subscription(Image, "/camera/color/image_raw", lambda m: rgb.append((time.monotonic(),m)), image_qos),
             node.create_subscription(Image, "/camera/depth/image_raw", lambda m: depth.append((time.monotonic(),m)), image_qos),
-            node.create_subscription(CameraInfo, "/camera/color/camera_info", lambda m: info.append(m), qos),
-            node.create_subscription(JointState, "/joint_states", receive_joints, qos)]
+            node.create_subscription(CameraInfo, "/camera/color/camera_info", lambda m: info.append(m), qos)]
     started = time.monotonic()
     deadline = started + 12.
     next_check = started + 3.
     pairs = []
+    qualified = []
+    rejected_exposures = []
+    executor = SingleThreadedExecutor(context=node.context)
+    executor.add_node(joint_node)
+    feedback_thread = Thread(target=executor.spin, name="head-joint-capture", daemon=True)
+    feedback_thread.start()
     try:
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=.02)
             now = time.monotonic()
-            if now < next_check or not (rgb and depth and info and (arm or camera_only)):
+            if now < next_check or not (rgb and depth and info):
                 continue
             next_check = now + .12
+            with feedback_lock:
+                arm_latest = arm[-1] if arm else None
+                joint_history = {name: tuple(rows) for name, rows in joints.items()}
+            if arm_latest is None and not camera_only:
+                continue
             ros_now = node.get_clock().now().nanoseconds*1e-9
             pairs = recent_pairs(rgb,depth,info[-1],now,ros_now)
             wanted = 6 if now-started < 9. else 3
-            if len(pairs) >= wanted and (camera_only or
-                    (now-arm[-1][0] <= .4 and abs(ros_now-stamp(arm[-1][1])) <= .5)):
+            if len(pairs) < wanted or (not camera_only and
+                    (now-arm_latest[0] > .4 or abs(ros_now-stamp(arm_latest[1])) > .5)):
+                continue
+            qualified, rejected_exposures = [], []
+            for _, a, b in pairs:
+                arrival = now - (ros_now-stamp(a))
+                try:
+                    mount, head_positions = exposure_pose(chain, joint_history, arrival)
+                except ValueError as exc:
+                    rejected_exposures.append(str(exc))
+                    continue
+                qualified.append((a, b, mount, head_positions))
+            if len(qualified) >= wanted and 0 <= ros_now-stamp(qualified[-1][0]) <= 1.:
                 break
         else:
             raise ValueError(f"live capture timed out after 12 s: RGB buffer={len(rgb)}, "
                              f"depth={len(depth)}, info={len(info)}, joint states={len(arm)}, "
-                             f"eligible pairs={len(pairs)} (need 3, exposure difference <=20 ms, newest <=1 s)")
+                             f"eligible pairs={len(pairs)}, with continuous head feedback={len(qualified)} "
+                             f"(need 3, exposure difference <=20 ms, newest <=1 s); "
+                             f"rejected exposures={sorted(set(rejected_exposures))}")
         ci = info[-1]
         if ci.header.frame_id != OPTICAL or ci.distortion_model not in ("plumb_bob", "rational_polynomial"):
             raise ValueError("unexpected colour camera frame or distortion model")
-        if not camera_only and (time.monotonic() - arm[-1][0] > .4 or
-                                abs(node.get_clock().now().nanoseconds*1e-9-stamp(arm[-1][1])) > .5):
+        with feedback_lock:
+            arm_history = tuple(arm)
+        if not camera_only and (time.monotonic() - arm_history[-1][0] > .4 or
+                                abs(node.get_clock().now().nanoseconds*1e-9-stamp(arm_history[-1][1])) > .5):
             raise ValueError("right-arm feedback not current")
         snapshots = []
-        for rx, a, b in pairs:
-            arrival=time.monotonic()-(node.get_clock().now().nanoseconds*1e-9-stamp(a))
-            mount,head_positions=exposure_pose(chain,joints,arrival)
+        for a, b, mount, head_positions in qualified:
             mode="exposure_joint_fk_plus_local_solution"
             sample=dict(rgb=bridge.imgmsg_to_cv2(a, "bgr8"),
                                   depth=bridge.imgmsg_to_cv2(b,"passthrough"),
                                   k=np.reshape(ci.k,(3,3)), d=np.array(ci.d),
                                   T=mount@mount_to_optical, head_positions=head_positions,
                                   rgb_s=stamp(a),depth_s=stamp(b),transform_mode=mode)
-            before=[m for _,m in arm if stamp(m)<=stamp(a)]
-            after=[m for _,m in arm if stamp(m)>stamp(a)]
+            before=[m for _,m in arm_history if stamp(m)<=stamp(a)]
+            after=[m for _,m in arm_history if stamp(m)>stamp(a)]
             if before and after:
                 left,right=before[-1],after[0]
                 span=stamp(right)-stamp(left)
@@ -142,10 +172,13 @@ def capture(node, *, camera_only=False):
                     sample["self_arm_q"]=q0+(q1-q0)*((stamp(a)-stamp(left))/span)
                     sample["self_arm_bracket_span_rad"]=float(np.max(np.abs(q1-q0)))
             snapshots.append(sample)
-        return snapshots, dict(zip(arm[-1][1].name,arm[-1][1].position)) if arm else None
+        return snapshots, dict(zip(arm_history[-1][1].name,arm_history[-1][1].position)) if arm_history else None
     finally:
+        executor.shutdown()
+        feedback_thread.join()
         for sub in subs:
             node.destroy_subscription(sub)
+        joint_node.destroy_node()
 
 
 def current_state(node, measured):

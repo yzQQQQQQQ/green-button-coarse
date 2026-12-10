@@ -49,7 +49,7 @@ def checked_live_start(proof, micro):
     return np.degrees(axes(proof["checked_start_rad"]))
 
 
-def checked_points(planning, velocity_caps_rad_s):
+def checked_points(planning, velocity_caps_rad_s, speed_cap_deg_s=COMMAND_CAP_DEG_S):
     """Preserve the validated position polyline, only lengthening segment times."""
     selected = planning["selected"]
     require(planning["status"] == "planned" and planning["plan_only"] is True
@@ -81,7 +81,8 @@ def checked_points(planning, velocity_caps_rad_s):
     require(limits.shape == (7, 2) and np.isfinite(limits).all()
             and np.all(q >= limits[:, 0] - 1.e-8) and np.all(q <= limits[:, 1] + 1.e-8),
             "invalid joint bounds")
-    caps = np.minimum(axes(velocity_caps_rad_s), math.radians(COMMAND_CAP_DEG_S))
+    require(0 < speed_cap_deg_s <= COMMAND_CAP_DEG_S, "invalid joint speed cap")
+    caps = np.minimum(axes(velocity_caps_rad_s), math.radians(speed_cap_deg_s))
     require(np.all(caps > 0), "missing positive URDF velocity bounds")
     dt = np.maximum(np.diff(t), np.max(np.abs(np.diff(q, axis=0)) / caps, axis=1))
     # Round up each segment separately so message quantization never exceeds a cap.
@@ -114,7 +115,8 @@ def driver_overlay():
     return dict(pid=loaded[0][0], library=loaded[0][1])
 
 
-def execute_checked(node, planning, encoders, report, *, check_scene, verify_only=False):
+def execute_checked(node, planning, encoders, report, *, check_scene, verify_only=False,
+                    speed_cap_deg_s=COMMAND_CAP_DEG_S):
     """One action request. check_scene() must revalidate this live single-wall scene immediately before send."""
     import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -286,8 +288,8 @@ def execute_checked(node, planning, encoders, report, *, check_scene, verify_onl
                     and math.isfinite(limits[i]) and limits[i] >= 0,
                     f"invalid live velocity configuration: {NAMES[i]}")
             limits[i] = min(limits[i], maximum.double_value) if limits[i] else maximum.double_value
-        report["effective_velocity_caps_rad_s"] = np.minimum(limits, math.radians(COMMAND_CAP_DEG_S)).tolist()
-        q, ns = checked_points(planning, limits)
+        q, ns = checked_points(planning, limits, speed_cap_deg_s)
+        report["effective_velocity_caps_rad_s"] = np.minimum(limits, math.radians(speed_cap_deg_s)).tolist()
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = NAMES
         goal.trajectory.points = [JointTrajectoryPoint(positions=row.tolist(), time_from_start=duration(t))

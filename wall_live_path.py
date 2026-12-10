@@ -4,7 +4,9 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 import numpy as np
-from initial_pose import OFFSET_FRAME, STANDOFF, TOLERANCE, backward_target
+from scipy.spatial.transform import Rotation
+from initial_pose import OFFSET_FRAME, STANDOFF, TOLERANCE, backward_target, planned_backward_target
+from wall_plan import LOCKED_JOINT_SAMPLE_DEG, LOCKED_TCP_MODE, locked_path_orientation
 
 from button_preapproach_plan import (
     FRAME, NAMES, TCP, HandModel, SnapshotChecker, matrix, micro_path_check,
@@ -150,6 +152,7 @@ def validate_live_path(node, state, point, normal, planning, *, step_m, lift_m, 
             or selected.get("interpolation") != "linear_positions_only"):
         raise ValueError("unsupported stage, joint order or interpolation")
     micro = stage == "reposition"
+    locked = planning.get("orientation_mode") == LOCKED_TCP_MODE
     if micro and (step_m is None or not .001 <= step_m <= .005):
         raise ValueError("reposition step must be 1–5 mm")
     path = np.asarray(selected["preview_path_rad"], dtype=float)
@@ -170,7 +173,8 @@ def validate_live_path(node, state, point, normal, planning, *, step_m, lift_m, 
     samples = [q0]
     for a, b in zip(polyline[:-1], polyline[1:]):
         dq = np.abs(b-a)
-        steps = max(1, int(np.ceil(dq.sum()/np.radians(1.))))
+        sample_angle = LOCKED_JOINT_SAMPLE_DEG if locked else 1.
+        steps = max(1, int(np.ceil(dq.sum()/np.radians(sample_angle))))
         if micro:
             steps = max(steps, int(np.ceil((dq @ model.tcp_levers)/.00015)))
         samples.extend(a + f*(b-a) for f in np.arange(1, steps+1)/steps)
@@ -178,6 +182,13 @@ def validate_live_path(node, state, point, normal, planning, *, step_m, lift_m, 
     micro_report = micro_path_check(model, samples, normal, step_m) if micro else None
     if micro and not micro_report["valid"]:
         raise ValueError(f"fresh micro path exceeds TCP corridor: {micro_report}")
+    orientation_report = None
+    if locked:
+        body = _fk(node, state, ["body_link"])["body_link"][:3, :3]
+        target_rotation = body @ Rotation.from_quat(planning["locked_tcp_in_body_xyzw"]).as_matrix()
+        orientation_report = locked_path_orientation(model, samples, target_rotation)
+        if not orientation_report["valid"]:
+            raise ValueError(f"live path changes the locked right TCP orientation: {orientation_report}")
 
     snapshot, diff = _scene(node)
     with tempfile.TemporaryDirectory(prefix="preflight_scene_") as directory:
@@ -205,7 +216,8 @@ def validate_live_path(node, state, point, normal, planning, *, step_m, lift_m, 
         raise ValueError(f"live gripper-to-cap plane bound {gap_bound*1000:.2f} mm below 25 mm")
     tcp = model.pose(path[-1])[:3,3]
     standoff = float((tcp-point)@normal if micro else point[0]-tcp[0])
-    endpoint_error = float(np.linalg.norm(tcp-backward_target(point)))
+    target = backward_target(point) if micro else planned_backward_target(point, selected)
+    endpoint_error = float(np.linalg.norm(tcp-target))
     if not micro and (planning.get("offset_frame") != OFFSET_FRAME or
                       not np.isfinite(endpoint_error) or endpoint_error > TOLERANCE):
         raise ValueError(f"live base-back endpoint differs by {endpoint_error*1000:.2f} mm")
@@ -215,5 +227,5 @@ def validate_live_path(node, state, point, normal, planning, *, step_m, lift_m, 
                 connector_max_joint_deg=float(np.degrees(np.abs(path[0]-q0).max())),
                 min_hand_plane_bound_mm=1000*gap_bound, endpoint_tcp_m=tcp.tolist(),
                 endpoint_standoff_mm=1000*standoff, endpoint_target_error_mm=1000*endpoint_error,
-                path_collision_check=checked,
+                path_collision_check=checked, path_orientation_check=orientation_report,
                 reposition_check=micro_report)

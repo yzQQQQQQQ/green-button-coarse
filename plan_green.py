@@ -5,8 +5,11 @@ from datetime import datetime
 from pathlib import Path
 
 import rclpy
+from scipy.spatial.transform import Rotation
+
 from coarse_button_check import capture, current_state, observe_series
-from wall_plan import plan_preapproach
+from wall_live_path import _fk
+from wall_plan import TCP, plan_preapproach
 
 
 def main():
@@ -19,9 +22,14 @@ def main():
     try:
         samples, measured = capture(node)
         frame, button = observe_series(samples, report, out)
-        result = plan_preapproach(node, current_state(node, measured), button["point"], button["normal"],
-                                  standoff=.10, retry_step_m=.002, max_offset_m=.006,
-                                  lift_m=frame["head_positions"]["lift_joint"])
+        state = current_state(node, measured)
+        frames = _fk(node, state, ["body_link", TCP])
+        body_tcp = frames["body_link"][:3, :3].T @ frames[TCP][:3, :3]
+        locked_quat = Rotation.from_matrix(body_tcp).as_quat().tolist()
+        result = plan_preapproach(node, state, button["point"], button["normal"],
+                                  standoff=.10, retry_step_m=.002, max_offset_m=.020,
+                                  lift_m=frame["head_positions"]["lift_joint"],
+                                  locked_tcp_in_body=locked_quat)
         report.update(status=result["status"], plan=result)
         selected = result.get("selected") or {}
         print("Button in base_link (m):", button["point"], flush=True)

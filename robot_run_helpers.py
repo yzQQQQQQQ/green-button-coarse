@@ -1,7 +1,7 @@
 import json
 
 import numpy as np
-from initial_pose import TOLERANCE, backward_target
+from initial_pose import TOLERANCE, planned_backward_target
 from wall_live_path import measured_tcp
 
 
@@ -36,7 +36,8 @@ def measure_endpoint(node, state, obs, plan, action, step_m):
         if (not .6*step_m <= advance <= 1.3*step_m or np.linalg.norm(delta) > 1.3*step_m
                 or np.linalg.norm(delta-advance*direction) > .35*step_m or delta @ normal <= 0):
             raise RuntimeError("actual encoder FK does not confirm the planned millimetre reposition")
-    elif np.linalg.norm(end-backward_target(obs["point"])) > TOLERANCE or np.linalg.norm(end-selected["endpoint_tcp_m"]) > .004:
+    elif (np.linalg.norm(end-planned_backward_target(obs["point"], selected)) > TOLERANCE
+          or np.linalg.norm(end-selected["endpoint_tcp_m"]) > .004):
         raise RuntimeError("actual encoder FK does not confirm the preapproach endpoint")
 
 
